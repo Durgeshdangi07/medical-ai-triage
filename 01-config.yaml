@@ -1,0 +1,146 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: medai-config
+data:
+  CELERY_BROKER_URL: "redis://redis-service:6379/0"
+  CELERY_RESULT_BACKEND: "redis://redis-service:6379/0"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: medai-secrets
+type: Opaque
+stringData:
+  DATABASE_URL: "postgresql://triage_user:securepassword@postgres-service:5432/triage_db"
+  apiVersion: v1
+kind: Service
+metadata:
+  name: redis-service
+spec:
+  ports:
+    - port: 6379
+  selector:
+    app: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-deployment
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: medai-worker
+spec:
+  replicas: 3 # Scale this up based on GPU availability and image volume
+  selector:
+    matchLabels:
+      app: medai-worker
+  template:
+    metadata:
+      labels:
+        app: medai-worker
+    spec:
+      containers:
+        - name: worker
+          image: your-registry/medai-backend:latest
+          command: ["celery", "-A", "backend.worker.celery_app", "worker", "--loglevel=info"]
+          envFrom:
+            - configMapRef:
+                name: medai-config
+            - secretRef:
+                name: medai-secrets
+          resources:
+            limits:
+              nvidia.com/gpu: 1 # Assuming GPU nodes are available
+              memory: "4Gi"
+              apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: medai-backend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: medai-backend
+  template:
+    metadata:
+      labels:
+        app: medai-backend
+    spec:
+      containers:
+        - name: backend
+          image: your-registry/medai-backend:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: medai-config
+            - secretRef:
+                name: medai-secrets
+          volumeMounts:
+            - name: shared-storage
+              mountPath: /app/storage
+      volumes:
+        - name: shared-storage
+          persistentVolumeClaim:
+            claimName: efs-storage-claim # Requires a ReadWriteMany PVC (like AWS EFS) in production
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-service
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8000
+      targetPort: 8000
+  selector:
+    app: medai-backend
+    apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: medai-frontend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: medai-frontend
+  template:
+    metadata:
+      labels:
+        app: medai-frontend
+    spec:
+      containers:
+        - name: frontend
+          image: your-registry/medai-frontend:latest
+          ports:
+            - containerPort: 3000
+          env:
+            - name: NEXT_PUBLIC_API_URL
+              value: "https://api.yourdomain.com"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend-service
+spec:
+  type: LoadBalancer # Exposes the UI to the public internet
+  ports:
+    - port: 80
+      targetPort: 3000
+  selector:
+    app: medai-frontend
